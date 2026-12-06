@@ -72,6 +72,8 @@ class UsageTests(TempClaudeHome):
         finally:
             os.chmod(self.paths.home, 0o755)
         self.assertEqual((code, out), (0, ""))
+        if self.paths.usage_log.exists():
+            self.paths.usage_log.unlink()
         os.makedirs(self.paths.usage_log)  # a directory where the log file should be: open() fails even as root
         code, out = run_main(["log-usage"], tool_event("x"))
         self.assertEqual((code, out), (0, ""))

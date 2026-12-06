@@ -12,6 +12,7 @@ from .paths import Paths
 from .registry import COLUMNS, Registry, Row
 from .scan import scan
 from .paths import now
+from .hooks import SettingsError, install_hooks, uninstall_hooks
 from .usage import latest_usage, log_usage, stale_rows
 
 SCRIPT_SUFFIXES = {".sh", ".py", ".js", ".ts", ".rb", ".pl", ".bash", ".zsh"}
@@ -180,6 +181,29 @@ def cmd_stale(args, paths: Paths) -> int:
     return 0
 
 
+def hook_command() -> str:
+    import os
+    import shlex
+    script = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "skillm.py"))
+    return f"{shlex.quote(sys.executable)} {shlex.quote(script)} log-usage"
+
+
+def cmd_hooks(args, paths: Paths) -> int:
+    try:
+        if args.action == "install":
+            backup = install_hooks(paths, hook_command())
+            msg = ("Usage-logging hooks already installed." if backup is None else
+                   f"Added usage-logging hooks to {paths.settings_file}"
+                   + (f" (backup: {backup})" if backup != paths.settings_file else ""))
+        else:
+            msg = ("Removed usage-logging hooks." if uninstall_hooks(paths)
+                   else "No usage-logging hooks to remove.")
+    except SettingsError as e:
+        raise CliError(str(e))
+    emit(args, {"message": msg}, lambda: msg)
+    return 0
+
+
 def cmd_report(args, paths: Paths) -> int:
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
@@ -225,6 +249,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("stale", parents=[common], help="suggest skills to clean up")
     p.add_argument("--days", type=int, default=90)
     COMMANDS["stale"] = cmd_stale
+
+    p = sub.add_parser("hooks", parents=[common], help="install/uninstall the usage-logging hooks")
+    p.add_argument("action", choices=["install", "uninstall"])
+    COMMANDS["hooks"] = cmd_hooks
 
     p = sub.add_parser("log-usage", help="(used by the Claude Code hook) record a skill use from stdin")
     COMMANDS["log-usage"] = cmd_log_usage

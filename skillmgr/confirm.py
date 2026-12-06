@@ -17,9 +17,12 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def install_payload(repo: str, commit: str, subpath: str, files: list) -> dict:
-    return {"action": "install", "repo": repo, "commit": commit, "path": subpath,
-            "files": sorted([list(f) for f in files])}
+def install_payload(repo: str, commit: str, subpath: str, files: list, replaces: tuple = ()) -> dict:
+    payload = {"action": "install", "repo": repo, "commit": commit, "path": subpath,
+               "files": sorted([list(f) for f in files])}
+    if replaces:
+        payload["replaces"] = list(replaces)  # (path, tree hash) of the folder --replace would trash
+    return payload
 
 
 def tree_hash(folder: Path) -> str:

@@ -20,7 +20,12 @@ installed, and when it was last used.
   (with its first lines). Scripts are code Claude may run later, so point them
   out. Only after you get a yes from the user, run
   `skillm install <spec> --confirm <code> --json` with the code from the
-  preview. Never invent or reuse a code from another preview.
+  preview. Never invent or reuse a code from another preview. If installing
+  into a project, pass the same `--project <dir>` to both preview and install.
+- If the preview has a `replaces` entry, a skill with that name already exists
+  there. Tell the user which folder it is and where it came from, and add
+  `--replace` only if they agree (the old one goes to the trash). Skills that
+  contain links to other files are refused; explain why.
 - **Removing:** run `skillm remove <name> --json` first. It removes nothing and
   returns a plan and a code. Show the user exactly which folders will go and get
   a yes before running `skillm remove <name> --confirm <code> --json`.
@@ -54,7 +59,7 @@ installed, and when it was last used.
 | Install | `skillm install <spec> --confirm <code> --json` (`--project <dir>` to install into one project; `--replace` to swap out a skill with the same name) |
 | Remove | `skillm remove <name...> --json`, then `--confirm <code>` |
 | What should I clean up | `skillm stale --json` (`--days N`, default 90) |
-| Work out where mystery skills came from | `skillm whence <name> --json` or `skillm whence --all --json` |
+| Work out where mystery skills came from | `skillm whence <name> --json` or `skillm whence --all --json` (a recorded origin is kept; `--recheck` searches anyway) |
 | User confirms a guessed origin | `skillm confirm-origin <name> <owner/repo[/path]> --json` |
 | A spreadsheet / summary of everything | `skillm report --out <folder> --json` |
 

@@ -21,7 +21,7 @@ def _unquote(value: str) -> str:
 
 def parse_frontmatter(text: str) -> dict:
     """Parse the minimal YAML subset used in SKILL.md frontmatter."""
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     if not lines or lines[0].strip() != "---":
         return {}
     try:
@@ -47,8 +47,12 @@ def parse_frontmatter(text: str) -> dict:
                 i += 1
             result[key] = " ".join(block)
             continue
-        result[key] = _unquote(value)
         i += 1
+        cont = []
+        while i < len(body) and body[i].startswith((" ", "\t")) and body[i].strip():
+            cont.append(body[i].strip())
+            i += 1
+        result[key] = _unquote(" ".join([value] + cont) if cont else value)
     return result
 
 

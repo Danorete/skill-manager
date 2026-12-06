@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import sys
@@ -11,7 +12,7 @@ from typing import Optional
 from . import runner
 from .confirm import code as make_code
 from .confirm import file_sha256, install_payload
-from .confirm import remove_payload
+from .confirm import remove_payload, tree_hash
 from .errors import Ambiguous, CliError, NotFound
 from .frontmatter import parse_skill_md
 from .github import fetch
@@ -47,6 +48,9 @@ class PreviewResult:
     files: list
     scripts: list = field(default_factory=list)  # [(relpath, first lines)]
     code: str = ""
+    target: str = ""
+    scope: str = ""
+    replaces: dict = field(default_factory=dict)  # existing folder that --replace would move to the trash
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -70,23 +74,54 @@ def _select(fetched) -> str:
     return fetched.skills[0]
 
 
-def _preview_from(fetched) -> tuple:
+def _links_in(folder: Path) -> list:
+    links = []
+    for root, dirs, files in os.walk(folder, followlinks=False):
+        dirs[:] = [d for d in dirs if d != ".git" or Path(root) != folder]
+        for n in dirs + files:
+            p = Path(root) / n
+            if p.is_symlink():
+                links.append(p.relative_to(folder).as_posix())
+    return sorted(links)
+
+
+def _target(paths: Paths, name: str, fallback: str, project: Optional[Path]) -> tuple:
+    dirname = safe_name(name, fallback)
+    if project:
+        return Path(project).expanduser().resolve() / ".claude" / "skills" / dirname, "project"
+    return paths.skills_dir / dirname, "personal"
+
+
+def _preview_from(fetched, paths: Paths, project: Optional[Path]) -> tuple:
     sub = _select(fetched)
     folder = fetched.root / sub if sub else fetched.root
+    links = _links_in(folder)
+    if links:
+        raise CliError("Not installing: this skill contains links to other files or folders, so its preview "
+                       "couldn't show everything it would install:\n" + "\n".join(f"  {l}" for l in links))
     files = skill_files(folder)
-    meta = parse_skill_md(folder / "SKILL.md", Path(sub).name if sub else fetched.repo.split("/")[1])
+    fallback = Path(sub).name if sub else fetched.repo.split("/")[1]
+    meta = parse_skill_md(folder / "SKILL.md", fallback)
     hashes = [(f, file_sha256(folder / f)) for f in files]
+    target, scope = _target(paths, meta.name, fallback, project)
+    replaces, replace_key = {}, ()
+    if target.exists() or target.is_symlink():
+        old = Registry.load(paths).rows.get(str(target))
+        replaces = {"path": str(target), "source": (old.source_repo or old.source_type) if old else "unknown",
+                    "files": len(skill_files(target)) if target.is_dir() else 0}
+        replace_key = (str(target), tree_hash(target) if target.is_dir() else "")
     result = PreviewResult(
         repo=fetched.repo, commit=fetched.commit, subpath=sub, name=meta.name,
         description=meta.description, files=files,
         scripts=[(f, _first_lines(folder / f)) for f in files if is_script(f)],
-        code=make_code(install_payload(fetched.repo, fetched.commit, sub, hashes)))
+        code=make_code(install_payload(fetched.repo, fetched.commit, sub, hashes, replace_key)),
+        target=str(target), scope=scope, replaces=replaces)
     return result, folder
 
 
-def preview(paths: Paths, spec: str, run=runner.run) -> PreviewResult:
+def preview(paths: Paths, spec: str, project: Optional[Path] = None, run=runner.run) -> PreviewResult:
     with tempfile.TemporaryDirectory(prefix="skillm-") as tmp:
-        result, _ = _preview_from(fetch(spec, Path(tmp), run))
+        result, _ = _preview_from(fetch(spec, Path(tmp), run), paths, project)
         return result
 
 
@@ -97,9 +132,13 @@ def render_preview(p: PreviewResult) -> str:
     lines += [f"    {f}" + ("  [script]" if f in scripts else "") for f in p.files]
     for s, head in p.scripts:
         lines += ["", f"  first lines of {s}:"] + [f"    | {l}" for l in head.rstrip("\n").split("\n")]
+    lines += ["", f"  would install to: {p.target}"]
+    if p.replaces:
+        lines += [f"  WARNING: this would replace the existing skill at {p.replaces['path']}",
+                  f"  (origin: {p.replaces['source']}, {p.replaces['files']} files); it would be moved to the trash."]
     lines += ["", f"  confirmation code: {p.code}",
               f"  To install: skillm install {p.repo}" + (f"/{p.subpath}" if p.subpath else "")
-              + f" --confirm {p.code}"]
+              + f" --confirm {p.code}" + (" --replace" if p.replaces else "")]
     return "\n".join(lines)
 
 
@@ -125,7 +164,7 @@ def _ask(prompt: str) -> bool:
 def install(paths: Paths, spec: str, confirm: Optional[str], project: Optional[Path],
             replace: bool, interactive: bool, run=runner.run) -> Row:
     with tempfile.TemporaryDirectory(prefix="skillm-") as tmp:
-        result, folder = _preview_from(fetch(spec, Path(tmp), run))
+        result, folder = _preview_from(fetch(spec, Path(tmp), run), paths, project)
         if confirm is None:
             if not interactive:
                 raise CliError("Installing needs a confirmation code. Run `skillm preview "
@@ -133,32 +172,35 @@ def install(paths: Paths, spec: str, confirm: Optional[str], project: Optional[P
             print(render_preview(result))
             if not _ask("Install this skill? [y/N] "):
                 raise CliError("Not installed.", 3)
+            replace = replace or bool(result.replaces)
         elif confirm != result.code:
-            raise CliError("The confirmation code doesn't match: the skill changed since the preview, "
-                           "or the code is for a different skill. Run preview again.", 3)
+            raise CliError("The confirmation code doesn't match: the skill (or the folder it would replace) "
+                           "changed since the preview, or the code is for a different skill. Run preview again.", 3)
+        if result.replaces and not replace:
+            raise CliError(f"A skill already exists at {result.target}. To move it to the trash and install "
+                           "this one instead, add --replace (only after the user agrees).")
 
-        dirname = safe_name(result.name, Path(result.subpath).name if result.subpath else result.repo.split("/")[1])
-        if project:
-            skills_root = Path(project).expanduser().resolve() / ".claude" / "skills"
-            scope = "project"
-        else:
-            skills_root, scope = paths.skills_dir, "personal"
-        target = skills_root / dirname
+        target = Path(result.target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".skillm-install-", dir=str(target.parent)))
+        try:
+            shutil.copytree(str(folder), str(staging / "skill"), symlinks=True,
+                            ignore=shutil.ignore_patterns(".git"))
+        except (OSError, shutil.Error) as e:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise CliError(f"Couldn't copy the skill: {e}")
         reg = Registry.load(paths)
-        if target.exists() or target.is_symlink():
-            if not replace:
-                raise CliError(f"A skill already exists at {target}. Use --replace to move the old one "
-                               "to the trash and install this one.")
+        stamp = iso(now())
+        if result.replaces:
             trashed = move_to_trash(paths, target)
-            old = reg.rows.get(str(target))
+            old = reg.rows.pop(str(target), None)
             if old:
                 reg.upsert(Row(**dict(old.to_dict(), path=str(trashed), status="removed",
-                                      removed_at=iso(now()), trash_path=str(trashed))))
-        skills_root.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(str(folder), str(target), ignore=shutil.ignore_patterns(".git"))
+                                      removed_at=stamp, trash_path=str(trashed))))
+        os.replace(str(staging / "skill"), str(target))
+        shutil.rmtree(staging, ignore_errors=True)
 
-    stamp = iso(now())
-    row = Row(name=result.name, scope=scope, path=str(target), description=result.description,
+    row = Row(name=result.name, scope=result.scope, path=str(target), description=result.description,
               source_type="github", source_repo=result.repo, source_path=result.subpath,
               source_commit=result.commit, installed_at=stamp, last_seen_at=stamp)
     reg.upsert(row)

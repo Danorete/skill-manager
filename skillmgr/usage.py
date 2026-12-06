@@ -143,6 +143,10 @@ def latest_usage(paths: Paths) -> dict:
 
 def stale_rows(registry: Registry, days: int, at: datetime) -> list:
     cutoff = iso(at - timedelta(days=days))
-    return sorted((r for r in registry.active()
-                   if r.scope != "plugin" and (not r.last_used_at or r.last_used_at < cutoff)),
+    def is_stale(r) -> bool:
+        if r.last_used_at:
+            return r.last_used_at < cutoff
+        return not r.installed_at or r.installed_at < cutoff  # give new installs time to be used
+
+    return sorted((r for r in registry.active() if r.scope != "plugin" and is_stale(r)),
                   key=lambda r: (r.last_used_at, r.name))

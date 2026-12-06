@@ -144,11 +144,13 @@ def cmd_stale(args, paths: Paths) -> int:
     return 0
 
 
-def hook_command() -> str:
+def hook_command(script: Optional[str] = None) -> str:
+    """Shell command for the hooks. It must never fail: a non-zero exit from a
+    UserPromptSubmit hook would block the user's prompt."""
     import os
     import shlex
-    script = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "skillm.py"))
-    return f"{shlex.quote(sys.executable)} {shlex.quote(script)} log-usage"
+    script = script or os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "skillm.py"))
+    return f"{shlex.quote(sys.executable)} {shlex.quote(script)} log-usage >/dev/null 2>&1 || true"
 
 
 def cmd_hooks(args, paths: Paths) -> int:
@@ -168,7 +170,7 @@ def cmd_hooks(args, paths: Paths) -> int:
 
 
 def cmd_preview(args, paths: Paths) -> int:
-    p = preview(paths, args.spec)
+    p = preview(paths, args.spec, Path(args.project) if args.project else None)
     emit(args, p.to_dict(), lambda: render_preview(p))
     return 0
 
@@ -235,7 +237,7 @@ def cmd_whence(args, paths: Paths) -> int:
     results, gh_problem = [], None
     for row in targets:
         try:
-            whence(paths, row)
+            whence(paths, row, recheck=args.recheck)
         except GhMissing as e:
             gh_problem = e
             if not args.all and row.source_type in ("unknown", "guessed"):
@@ -322,6 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("preview", parents=[common], help="show what a GitHub skill contains, without installing")
     p.add_argument("spec", help="owner/repo or owner/repo/path/to/skill")
+    p.add_argument("--project", metavar="DIR", help="preview installing into this project")
     COMMANDS["preview"] = cmd_preview
 
     p = sub.add_parser("install", parents=[common], help="install a skill from GitHub")
@@ -345,6 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("whence", parents=[common], help="work out where a skill came from")
     p.add_argument("name", nargs="?")
     p.add_argument("--all", action="store_true", help="every skill whose origin is unknown")
+    p.add_argument("--recheck", action="store_true", help="search GitHub even if an origin is already recorded")
     p.add_argument("--path", help="pick one when several skills share a name")
     COMMANDS["whence"] = cmd_whence
 

@@ -9,7 +9,7 @@ from typing import Callable, Optional
 
 from . import __doc__ as PKG_DOC
 from .errors import Ambiguous, CliError, NotFound
-from .ops import install, is_script, preview, render_preview
+from .ops import install, is_script, preview, remove, remove_plan, render_preview, resolve_one
 from .paths import Paths
 from .registry import COLUMNS, Registry, Row
 from .scan import scan
@@ -26,21 +26,6 @@ def emit(args, data, human: Callable[[], str]) -> None:
         text = human()
         if text:
             print(text)
-
-
-def resolve_one(registry: Registry, name: str, path_opt: Optional[str]) -> Row:
-    if path_opt:
-        key = str(Path(path_opt).expanduser())
-        row = registry.rows.get(key) or registry.rows.get(str(Path(key).resolve()))
-        if row is None or row.status != "active":
-            raise CliError(f"No active skill at {path_opt}.")
-        return row
-    matches = registry.get_by_name(name)
-    if not matches:
-        raise NotFound(name)
-    if len(matches) > 1:
-        raise Ambiguous(name, matches)
-    return matches[0]
 
 
 def list_files(folder: Path) -> list:
@@ -196,6 +181,29 @@ def cmd_install(args, paths: Paths) -> int:
     return 0
 
 
+def cmd_remove(args, paths: Paths) -> int:
+    if args.confirm is None:
+        plan = remove_plan(paths, args.names, args.path)
+        if sys.stdin.isatty() and not args.json:
+            print(plan.render())
+            try:
+                ok = input("Move these to the trash? [y/N] ").strip().lower() in ("y", "yes")
+            except EOFError:
+                ok = False
+            if not ok:
+                print("Nothing removed.")
+                return 3
+            args.confirm = plan.code
+        else:
+            emit(args, plan.to_dict(), plan.render)
+            return 3
+    rows = remove(paths, args.names, args.path, args.confirm)
+    emit(args, [r.to_dict() for r in rows],
+         lambda: "\n".join(f"Moved {r.name} to {r.trash_path}" for r in rows)
+         + "\n(To undo, move the folder back and run `skillm scan`.)")
+    return 0
+
+
 def cmd_report(args, paths: Paths) -> int:
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
@@ -264,6 +272,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--project", metavar="DIR", help="install into this project instead of your personal skills")
     p.add_argument("--replace", action="store_true", help="move an existing skill with the same name to the trash")
     COMMANDS["install"] = cmd_install
+
+    p = sub.add_parser("remove", parents=[common], help="move skills to the trash (shows a plan first)")
+    p.add_argument("names", nargs="+")
+    p.add_argument("--path", help="pick one when several skills share a name")
+    p.add_argument("--confirm", metavar="CODE", help="confirmation code from the plan")
+    COMMANDS["remove"] = cmd_remove
 
     p = sub.add_parser("report", parents=[common], help="write a CSV + Markdown report")
     p.add_argument("--out", default=".", help="folder to write the report into")

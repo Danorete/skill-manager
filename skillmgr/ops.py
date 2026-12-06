@@ -11,7 +11,8 @@ from typing import Optional
 from . import runner
 from .confirm import code as make_code
 from .confirm import file_sha256, install_payload
-from .errors import CliError
+from .confirm import remove_payload
+from .errors import Ambiguous, CliError, NotFound
 from .frontmatter import parse_skill_md
 from .github import fetch
 from .paths import Paths, iso, now
@@ -163,3 +164,73 @@ def install(paths: Paths, spec: str, confirm: Optional[str], project: Optional[P
     reg.upsert(row)
     reg.save()
     return row
+
+
+def resolve_one(registry: Registry, name: str, path_opt: Optional[str]) -> Row:
+    if path_opt:
+        key = str(Path(path_opt).expanduser())
+        row = registry.rows.get(key) or registry.rows.get(str(Path(key).resolve()))
+        if row is None or row.status != "active":
+            raise CliError(f"No active skill at {path_opt}.")
+        return row
+    matches = registry.get_by_name(name)
+    if not matches:
+        raise NotFound(name)
+    if len(matches) > 1:
+        raise Ambiguous(name, matches)
+    return matches[0]
+
+
+@dataclass
+class RemovePlan:
+    rows: list
+    code: str
+    file_counts: list
+
+    def to_dict(self) -> dict:
+        return {"code": self.code, "skills": [dict(name=r.name, scope=r.scope, path=r.path, files=n)
+                                              for r, n in zip(self.rows, self.file_counts)]}
+
+    def render(self) -> str:
+        lines = ["These skill folders would be moved to the trash (recoverable):"]
+        for r, n in zip(self.rows, self.file_counts):
+            lines.append(f"  {r.name}  ({r.scope}, {n} file{'s' if n != 1 else ''})  {r.path}")
+        names = " ".join(r.name for r in self.rows)
+        lines += ["", f"  confirmation code: {self.code}",
+                  f"  To remove: skillm remove {names} --confirm {self.code}"]
+        return "\n".join(lines)
+
+
+def remove_plan(paths: Paths, names: list, path_opt: Optional[str]) -> RemovePlan:
+    reg = Registry.load(paths)
+    rows: list = []
+    for name in names:
+        row = resolve_one(reg, name, path_opt if len(names) == 1 else None)
+        if row.scope == "plugin":
+            plugin = row.source_type.split(":", 1)[-1]
+            raise CliError(f"'{row.name}' comes from the plugin '{plugin}', so skill-manager won't delete it "
+                           "(the plugin would bring it back on its next update). To stop using it, turn off "
+                           "the plugin: run /plugin in Claude Code.")
+        if not Path(row.path).is_dir():
+            raise CliError(f"{row.path} no longer exists. Run `skillm scan` to refresh the registry.")
+        if row not in rows:
+            rows.append(row)
+    code = make_code(remove_payload([Path(r.path) for r in rows]))
+    return RemovePlan(rows, code, [len(skill_files(Path(r.path))) for r in rows])
+
+
+def remove(paths: Paths, names: list, path_opt: Optional[str], confirm: str) -> list:
+    plan = remove_plan(paths, names, path_opt)
+    if confirm != plan.code:
+        raise CliError("The confirmation code doesn't match: the skill folders changed since the plan, "
+                       "or the code is for different skills. Run `skillm remove` again without --confirm.", 3)
+    reg = Registry.load(paths)
+    stamp = iso(now())
+    done = []
+    for r in plan.rows:
+        dest = move_to_trash(paths, Path(r.path))
+        row = reg.rows[r.path]
+        row.status, row.removed_at, row.trash_path = "removed", stamp, str(dest)
+        done.append(row)
+    reg.save()
+    return done

@@ -67,3 +67,48 @@ class DiscoverTests(TempClaudeHome):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PluginManifestTests(TempClaudeHome):
+    def plugin(self, rel, manifest):
+        root = self.paths.plugins_dir / rel
+        (root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+        (root / ".claude-plugin" / "plugin.json").write_text(json.dumps(manifest))
+        return root
+
+    def found(self):
+        return sorted((f.plugin, f.name, str(f.path.relative_to(self.paths.plugins_dir)))
+                      for f in discover(self.paths, [])[0])
+
+    def test_declared_skills_path_uses_manifest_name(self):
+        root = self.plugin("synced/u/ui-ux-pro-max", {"name": "ui-ux-pro-max", "skills": "./.claude/skills/"})
+        make_skill(root / ".claude" / "skills", "brand")
+        make_skill(root / "cli" / "assets" / "skills", "brand")  # packaging copy, not loaded
+        self.assertEqual(self.found(), [("ui-ux-pro-max", "brand", "synced/u/ui-ux-pro-max/.claude/skills/brand")])
+
+    def test_declared_path_that_is_itself_a_skill(self):
+        root = self.plugin("synced/u/coursera", {"name": "learn-with-coursera", "skills": ["./learn-with-coursera"]})
+        make_skill(root, "learn-with-coursera")
+        self.assertEqual([f[:2] for f in self.found()], [("learn-with-coursera", "learn-with-coursera")])
+
+    def test_default_skills_dir_plus_declared(self):
+        root = self.plugin("synced/u/abc123", {"name": "cellcog", "skills": "./extra/"})
+        make_skill(root / "skills", "one")
+        make_skill(root / "extra", "two")
+        self.assertEqual([f[:2] for f in self.found()], [("cellcog", "one"), ("cellcog", "two")])
+
+    def test_unlisted_nested_skills_ignored(self):
+        root = self.plugin("synced/u/p", {"name": "p"})
+        make_skill(root / "skills", "real")
+        make_skill(root / "docs" / "examples" / "skills", "example")
+        make_skill(root / ".claude" / "skills", "devonly")
+        self.assertEqual([f[:2] for f in self.found()], [("p", "real")])
+
+    def test_manifestless_dot_dir_uses_parent_name(self):
+        make_skill(self.paths.plugins_dir / "synced" / "u" / "myplug" / ".claude" / "skills", "x")
+        self.assertEqual([f[:2] for f in self.found()], [("myplug", "x")])
+
+    def test_declared_path_cannot_escape_plugin(self):
+        outside = make_skill(self.tmp / "elsewhere", "escapee")
+        self.plugin("synced/u/bad", {"name": "bad", "skills": "../../../../elsewhere"})
+        self.assertEqual(self.found(), [])

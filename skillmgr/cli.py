@@ -11,6 +11,8 @@ from . import __doc__ as PKG_DOC
 from .paths import Paths
 from .registry import COLUMNS, Registry, Row
 from .scan import scan
+from .paths import now
+from .usage import latest_usage, log_usage, stale_rows
 
 SCRIPT_SUFFIXES = {".sh", ".py", ".js", ".ts", ".rb", ".pl", ".bash", ".zsh"}
 
@@ -97,6 +99,9 @@ def list_rows(args, paths: Paths) -> list:
         rows = [r for r in rows if r.scope == args.scope]
     if args.unknown:
         rows = [r for r in rows if r.source_type in ("unknown", "guessed")]
+    if getattr(args, "stale", None) is not None:
+        keep = {r.path for r in stale_rows(reg, args.stale, now())}
+        rows = [r for r in rows if r.path in keep]
     return sorted(rows, key=lambda r: (r.scope, r.name))
 
 
@@ -110,13 +115,7 @@ def render_rows(rows: list) -> str:
 # ---- commands -------------------------------------------------------------
 
 def cmd_scan(args, paths: Paths) -> int:
-    usage = None
-    try:
-        from .usage import latest_usage
-        usage = latest_usage(paths)
-    except ImportError:
-        pass
-    res = scan(paths, args.project or [], usage=usage)
+    res = scan(paths, args.project or [], usage=latest_usage(paths))
     data = {"total": res.total, "added": [r.name for r in res.added], "removed": [r.name for r in res.removed]}
     emit(args, data, lambda: (
         f"Scanned {res.total} skills: {len(res.added)} new, {len(res.removed)} gone since last scan."
@@ -161,6 +160,26 @@ def cmd_info(args, paths: Paths) -> int:
     return 0
 
 
+def cmd_log_usage(args, paths: Paths) -> int:
+    try:
+        log_usage(paths, sys.stdin.read())
+    except Exception:
+        pass
+    return 0
+
+
+def cmd_stale(args, paths: Paths) -> int:
+    rows = stale_rows(Registry.load(paths), args.days, now())
+    emit(args, [{k: getattr(r, k) for k in LIST_KEYS} for r in rows], lambda: (
+        f"{len(rows)} skill(s) with no recorded use in the last {args.days} days "
+        "(suggestions only — nothing is removed):\n"
+        + _table([(r.name, r.scope, _day(r.last_used_at) if r.last_used_at else "no recorded use",
+                   _short(r.description)) for r in rows],
+                 [("NAME",), ("SCOPE",), ("LAST USED",), ("DESCRIPTION",)])
+        if rows else f"No stale skills: everything was used in the last {args.days} days."))
+    return 0
+
+
 def cmd_report(args, paths: Paths) -> int:
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
@@ -200,7 +219,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("list", parents=[common], help="list skills")
     p.add_argument("--scope", choices=["personal", "project", "plugin"])
     p.add_argument("--unknown", action="store_true", help="only skills with unknown or guessed origin")
+    p.add_argument("--stale", type=int, metavar="DAYS", help="only skills with no recorded use in DAYS days")
     COMMANDS["list"] = cmd_list
+
+    p = sub.add_parser("stale", parents=[common], help="suggest skills to clean up")
+    p.add_argument("--days", type=int, default=90)
+    COMMANDS["stale"] = cmd_stale
+
+    p = sub.add_parser("log-usage", help="(used by the Claude Code hook) record a skill use from stdin")
+    COMMANDS["log-usage"] = cmd_log_usage
 
     p = sub.add_parser("info", parents=[common], help="everything known about one skill")
     p.add_argument("name")

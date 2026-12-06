@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -29,29 +30,78 @@ def _found(d: Path, scope: str, plugin: Optional[str] = None) -> Found:
     return Found(meta.name, scope, d, meta.description, plugin)
 
 
-def _plugin_name(skills_root: Path) -> str:
-    manifest = skills_root.parent / ".claude-plugin" / "plugin.json"
-    try:
-        name = json.loads(manifest.read_text()).get("name")
-        if name:
-            return str(name)
-    except (OSError, ValueError, AttributeError):
-        pass
-    return skills_root.parent.name
+def _skills_at(loc: Path) -> list:
+    """A skills location is either one skill folder or a folder of skill folders."""
+    if (loc / "SKILL.md").is_file():
+        return [loc]
+    return _skills_in(loc)
+
+
+def _declared(manifest: dict) -> list:
+    value = manifest.get("skills")
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, str)]
+    return []
+
+
+def _manifest_plugins(root: Path) -> tuple:
+    """Plugins with a .claude-plugin/plugin.json: skills come from <plugin>/skills/ plus any
+    paths the manifest declares. Other SKILL.md files inside the plugin are not loaded by
+    Claude Code (examples, packaging copies) and are ignored."""
+    found, roots = [], []
+    for mf in sorted(root.rglob("plugin.json")):
+        if mf.parent.name != ".claude-plugin" or "marketplaces" in mf.relative_to(root).parts:
+            continue
+        proot = mf.parent.parent
+        try:
+            manifest = json.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        if not isinstance(manifest, dict):
+            manifest = {}
+        name = str(manifest.get("name") or proot.name)
+        roots.append(proot)
+        real_root = proot.resolve()
+        locs = [proot / "skills"]
+        for rel in _declared(manifest):
+            loc = Path(os.path.normpath(str(proot / rel)))
+            real = loc.resolve()
+            if real == real_root or real_root in real.parents:
+                locs.append(loc)
+        seen = set()
+        for loc in locs:
+            for d in _skills_at(loc):
+                if d not in seen:
+                    seen.add(d)
+                    found.append((name, d))
+    return found, roots
+
+
+def _fallback_name(skills_root: Path) -> str:
+    owner = skills_root.parent
+    while owner.name.startswith(".") and owner.parent != owner:
+        owner = owner.parent
+    return owner.name
 
 
 def _plugin_skills(paths: Paths) -> list:
     root = paths.plugins_dir
     if not root.is_dir():
         return []
-    best: dict = {}
+    candidates, manifest_roots = _manifest_plugins(root)
     for md in root.rglob("SKILL.md"):
         d = md.parent
         if d.parent.name != "skills" or "marketplaces" in d.relative_to(root).parts:
             continue
-        plugin = _plugin_name(d.parent)
+        if any(r == d or r in d.parents for r in manifest_roots):
+            continue
+        candidates.append((_fallback_name(d.parent), d))
+    best: dict = {}
+    for plugin, d in candidates:
         key = (plugin, d.name)
-        mtime = md.stat().st_mtime
+        mtime = (d / "SKILL.md").stat().st_mtime
         if key not in best or mtime > best[key][0]:
             best[key] = (mtime, d, plugin)
     return [_found(d, "plugin", plugin) for _, d, plugin in sorted(best.values(), key=lambda v: str(v[1]))]

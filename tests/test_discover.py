@@ -108,6 +108,22 @@ class PluginManifestTests(TempClaudeHome):
         make_skill(self.paths.plugins_dir / "synced" / "u" / "myplug" / ".claude" / "skills", "x")
         self.assertEqual([f[:2] for f in self.found()], [("myplug", "x")])
 
+    def test_staging_copy_ignored(self):
+        real = self.plugin("synced/u/ui-ux-pro-max", {"name": "ui-ux-pro-max", "skills": "./.claude/skills/"})
+        make_skill(real / ".claude" / "skills", "ui-ux-pro-max")
+        staged = self.plugin("synced/u/.staging/1213/ui-ux-pro-max/unzip-4c99",
+                             {"name": "ui-ux-pro-max", "skills": "./.claude/skills/"})
+        newer = make_skill(staged / ".claude" / "skills", "ui-ux-pro-max")
+        t = time.time()
+        os.utime(newer / "SKILL.md", (t + 1000, t + 1000))
+        self.assertEqual(self.found(), [("ui-ux-pro-max", "ui-ux-pro-max",
+                                         "synced/u/ui-ux-pro-max/.claude/skills/ui-ux-pro-max")])
+
+    def test_manifestless_skill_in_hidden_dir_ignored(self):
+        make_skill(self.paths.plugins_dir / "synced" / "u" / ".staging" / "9" / "plug" / "skills", "x")
+        make_skill(self.paths.plugins_dir / "synced" / "u" / ".tmp" / "plug" / ".claude" / "skills", "y")
+        self.assertEqual(self.found(), [])
+
     def test_declared_path_cannot_escape_plugin(self):
         outside = make_skill(self.tmp / "elsewhere", "escapee")
         self.plugin("synced/u/bad", {"name": "bad", "skills": "../../../../elsewhere"})

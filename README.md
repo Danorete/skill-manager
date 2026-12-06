@@ -28,7 +28,7 @@ the real work behind the scenes, and you can also run it yourself.
 2. Download this repo and run the installer:
 
    ```bash
-   git clone https://github.com/<you>/skill-manager.git ~/skill-manager
+   git clone https://github.com/Danorete/skill-manager.git ~/skill-manager
    ```
 
    ```bash

@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import __doc__ as PKG_DOC
+from .errors import Ambiguous, CliError, NotFound
+from .ops import install, is_script, preview, render_preview
 from .paths import Paths
 from .registry import COLUMNS, Registry, Row
 from .scan import scan
@@ -15,25 +17,6 @@ from .paths import now
 from .hooks import SettingsError, install_hooks, uninstall_hooks
 from .usage import latest_usage, log_usage, stale_rows
 
-SCRIPT_SUFFIXES = {".sh", ".py", ".js", ".ts", ".rb", ".pl", ".bash", ".zsh"}
-
-
-class CliError(Exception):
-    def __init__(self, message: str, code: int = 1):
-        super().__init__(message)
-        self.code = code
-
-
-class Ambiguous(CliError):
-    def __init__(self, name: str, matches: list):
-        lines = "\n".join(f"  {r.path}  ({r.scope})" for r in matches)
-        super().__init__(f"More than one skill is named '{name}'. Pick one with --path:\n{lines}", 2)
-        self.matches = matches
-
-
-class NotFound(CliError):
-    def __init__(self, name: str):
-        super().__init__(f"No skill named '{name}' in the registry. Try `skillm scan` first.", 1)
 
 
 def emit(args, data, human: Callable[[], str]) -> None:
@@ -58,11 +41,6 @@ def resolve_one(registry: Registry, name: str, path_opt: Optional[str]) -> Row:
     if len(matches) > 1:
         raise Ambiguous(name, matches)
     return matches[0]
-
-
-def is_script(rel: str) -> bool:
-    p = Path(rel)
-    return p.suffix.lower() in SCRIPT_SUFFIXES or (p.parts and p.parts[0] in ("scripts", "bin"))
 
 
 def list_files(folder: Path) -> list:
@@ -204,6 +182,20 @@ def cmd_hooks(args, paths: Paths) -> int:
     return 0
 
 
+def cmd_preview(args, paths: Paths) -> int:
+    p = preview(paths, args.spec)
+    emit(args, p.to_dict(), lambda: render_preview(p))
+    return 0
+
+
+def cmd_install(args, paths: Paths) -> int:
+    interactive = args.confirm is None and sys.stdin.isatty() and not args.json
+    row = install(paths, args.spec, args.confirm, Path(args.project) if args.project else None,
+                  args.replace, interactive)
+    emit(args, row.to_dict(), lambda: f"Installed {row.name} from {row.source_repo} into {row.path}")
+    return 0
+
+
 def cmd_report(args, paths: Paths) -> int:
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
@@ -261,6 +253,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--path", help="pick one when several skills share a name")
     COMMANDS["info"] = cmd_info
+
+    p = sub.add_parser("preview", parents=[common], help="show what a GitHub skill contains, without installing")
+    p.add_argument("spec", help="owner/repo or owner/repo/path/to/skill")
+    COMMANDS["preview"] = cmd_preview
+
+    p = sub.add_parser("install", parents=[common], help="install a skill from GitHub")
+    p.add_argument("spec", help="owner/repo or owner/repo/path/to/skill")
+    p.add_argument("--confirm", metavar="CODE", help="confirmation code from `skillm preview`")
+    p.add_argument("--project", metavar="DIR", help="install into this project instead of your personal skills")
+    p.add_argument("--replace", action="store_true", help="move an existing skill with the same name to the trash")
+    COMMANDS["install"] = cmd_install
 
     p = sub.add_parser("report", parents=[common], help="write a CSV + Markdown report")
     p.add_argument("--out", default=".", help="folder to write the report into")

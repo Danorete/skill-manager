@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -76,3 +78,66 @@ def fetch(spec: str, tmpdir: Path, run=runner.run) -> Fetched:
     if sub:
         skills = [s for s in skills if s == sub or s.startswith(sub + "/")]
     return Fetched(f"{owner}/{repo}", commit, dest, sorted(skills), sub)
+
+
+@dataclass
+class Hit:
+    repo: str
+    path: str
+    name: str
+    description: str
+    stars: int
+    updated: str
+    install_spec: str = ""
+
+    def to_dict(self) -> dict:
+        from dataclasses import asdict
+        return asdict(self)
+
+
+def _skill_dir(path: str) -> str:
+    parts = path.split("/")[:-1]
+    return "/".join(parts)
+
+
+def code_search(query: str, limit: int, run=None) -> list:
+    """Return (repo, path, blob_sha) for SKILL.md files matching query."""
+    run = run or runner.run
+    out = run(["gh", "search", "code", query, "--filename", "SKILL.md",
+               "--json", "repository,path,sha", "--limit", str(limit)])
+    items = []
+    for d in json.loads(out or "[]"):
+        if not str(d.get("path", "")).endswith("SKILL.md"):
+            continue
+        items.append(((d.get("repository") or {}).get("nameWithOwner", ""), d["path"], d.get("sha", "")))
+    return items
+
+
+def search(topic: str, limit: int = 15, run=None) -> list:
+    from .frontmatter import NO_DESCRIPTION, parse_frontmatter
+    run = run or runner.run
+    items = code_search(topic, limit, run)
+    meta: dict = {}
+    hits = []
+    for repo, path, _ in items:
+        if repo not in meta:
+            try:
+                info = json.loads(run(["gh", "api", f"repos/{repo}"]))
+                meta[repo] = (int(info.get("stargazers_count") or 0), str(info.get("pushed_at") or ""))
+            except (CommandError, ValueError):
+                meta[repo] = (0, "")
+        try:
+            content = json.loads(run(["gh", "api", f"repos/{repo}/contents/{path}"])).get("content", "")
+            fm = parse_frontmatter(base64.b64decode(content).decode("utf-8", errors="replace"))
+        except (CommandError, ValueError):
+            fm = {}
+        sub = _skill_dir(path)
+        hits.append(Hit(repo=repo, path=path, name=str(fm.get("name") or (sub.split("/")[-1] if sub else repo.split("/")[1])),
+                        description=" ".join(str(fm.get("description") or NO_DESCRIPTION).split()),
+                        stars=meta[repo][0], updated=meta[repo][1],
+                        install_spec=f"{repo}/{sub}" if sub else repo))
+    return sorted(hits, key=lambda h: (-h.stars, h.repo, h.path))
+
+
+def find_by_name(name: str, run=None) -> list:
+    return code_search(f'"name: {name}"', 30, run)

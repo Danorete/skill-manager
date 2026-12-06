@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from typing import Optional
 
 from .errors import CliError
 
@@ -23,24 +22,12 @@ class GhMissing(CliError):
         super().__init__(GH_HELP + (f"\n({detail})" if detail else ""), 1)
 
 
-_gh_ok: Optional[bool] = None
-
-
-def _check_gh() -> None:
-    global _gh_ok
-    if _gh_ok:
-        return
-    if not shutil.which("gh"):
-        raise GhMissing("gh is not installed")
-    r = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise GhMissing("gh is not signed in")
-    _gh_ok = True
+AUTH_HINTS = ("gh auth login", "not logged in", "authentication required", "HTTP 401", "requires authentication")
 
 
 def run(cmd: list, cwd=None) -> str:
-    if cmd and cmd[0] == "gh":
-        _check_gh()
+    if cmd and cmd[0] == "gh" and not shutil.which("gh"):
+        raise GhMissing("gh is not installed")
     try:
         r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     except FileNotFoundError:
@@ -48,5 +35,7 @@ def run(cmd: list, cwd=None) -> str:
             raise CliError("git is not installed. On a Mac run: xcode-select --install")
         raise CliError(f"{cmd[0]} is not installed.")
     if r.returncode != 0:
+        if cmd and cmd[0] == "gh" and any(h.lower() in r.stderr.lower() for h in AUTH_HINTS):
+            raise GhMissing("gh is not signed in")
         raise CommandError(cmd, r.stderr)
     return r.stdout

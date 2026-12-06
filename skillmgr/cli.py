@@ -204,6 +204,64 @@ def cmd_remove(args, paths: Paths) -> int:
     return 0
 
 
+def cmd_search(args, paths: Paths) -> int:
+    from .github import search
+    hits = search(" ".join(args.topic), limit=args.limit)
+
+    def human() -> str:
+        if not hits:
+            return "No skills found on GitHub for that topic. Try different words."
+        out = []
+        for i, h in enumerate(hits, 1):
+            out += [f"{i}. {h.name}  —  {h.repo}  (★ {h.stars}, updated {_day(h.updated)})",
+                    f"   {_short(h.description, 110)}",
+                    f"   preview: skillm preview {h.install_spec}"]
+        return "\n".join(out) + "\n\nNothing is installed until you preview and confirm."
+
+    emit(args, [h.to_dict() for h in hits], human)
+    return 0
+
+
+def cmd_whence(args, paths: Paths) -> int:
+    from .origin import whence
+    from .runner import GhMissing
+    reg = Registry.load(paths)
+    if args.all:
+        targets = [r for r in reg.active() if r.source_type == "unknown" and r.scope != "plugin"]
+    elif args.name:
+        targets = [resolve_one(reg, args.name, args.path)]
+    else:
+        raise CliError("Give a skill name, or --all for every skill with an unknown origin.")
+    results, gh_problem = [], None
+    for row in targets:
+        try:
+            whence(paths, row)
+        except GhMissing as e:
+            gh_problem = e
+            if not args.all and row.source_type in ("unknown", "guessed"):
+                reg.save()
+                raise
+        reg.upsert(row)
+        results.append(row)
+    reg.save()
+    if gh_problem:
+        print(f"Some skills couldn't be checked on GitHub.\n{gh_problem}", file=sys.stderr)
+    emit(args, [dict(name=r.name, path=r.path, source_type=r.source_type, source_repo=r.source_repo,
+                     source_path=r.source_path, notes=r.notes) for r in results],
+         lambda: "\n".join(f"{r.name}: {r.source_type}" + (f" — {r.source_repo}" if r.source_repo else "")
+                           + (f"/{r.source_path}" if r.source_path else "")
+                           + (f"  ({r.notes})" if r.notes else "") for r in results) or "Nothing to check.")
+    return 0
+
+
+def cmd_confirm_origin(args, paths: Paths) -> int:
+    from .origin import confirm_origin
+    row = confirm_origin(paths, args.name, args.spec, args.path)
+    emit(args, row.to_dict(), lambda: f"Recorded {row.name} as coming from {row.source_repo}"
+         + (f"/{row.source_path}" if row.source_path else ""))
+    return 0
+
+
 def cmd_report(args, paths: Paths) -> int:
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
@@ -278,6 +336,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--path", help="pick one when several skills share a name")
     p.add_argument("--confirm", metavar="CODE", help="confirmation code from the plan")
     COMMANDS["remove"] = cmd_remove
+
+    p = sub.add_parser("search", parents=[common], help="search GitHub for skills")
+    p.add_argument("topic", nargs="+")
+    p.add_argument("--limit", type=int, default=15)
+    COMMANDS["search"] = cmd_search
+
+    p = sub.add_parser("whence", parents=[common], help="work out where a skill came from")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--all", action="store_true", help="every skill whose origin is unknown")
+    p.add_argument("--path", help="pick one when several skills share a name")
+    COMMANDS["whence"] = cmd_whence
+
+    p = sub.add_parser("confirm-origin", parents=[common], help="record where a skill came from")
+    p.add_argument("name")
+    p.add_argument("spec", help="owner/repo or owner/repo/path/to/skill")
+    p.add_argument("--path", help="pick one when several skills share a name")
+    COMMANDS["confirm-origin"] = cmd_confirm_origin
 
     p = sub.add_parser("report", parents=[common], help="write a CSV + Markdown report")
     p.add_argument("--out", default=".", help="folder to write the report into")

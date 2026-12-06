@@ -46,15 +46,25 @@ def _declared(manifest: dict) -> list:
     return []
 
 
+def _not_installed(root: Path, owner: Path) -> bool:
+    """True for folders Claude Code does not load plugins from: marketplace checkouts and
+    anything under a hidden folder, such as the .staging/<n>/<plugin>/unzip-* copies left
+    while a plugin downloads or updates."""
+    parts = owner.relative_to(root).parts
+    return "marketplaces" in parts or any(p.startswith(".") for p in parts)
+
+
 def _manifest_plugins(root: Path) -> tuple:
     """Plugins with a .claude-plugin/plugin.json: skills come from <plugin>/skills/ plus any
     paths the manifest declares. Other SKILL.md files inside the plugin are not loaded by
     Claude Code (examples, packaging copies) and are ignored."""
     found, roots = [], []
     for mf in sorted(root.rglob("plugin.json")):
-        if mf.parent.name != ".claude-plugin" or "marketplaces" in mf.relative_to(root).parts:
+        if mf.parent.name != ".claude-plugin":
             continue
         proot = mf.parent.parent
+        if _not_installed(root, proot):
+            continue
         try:
             manifest = json.loads(mf.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -79,11 +89,11 @@ def _manifest_plugins(root: Path) -> tuple:
     return found, roots
 
 
-def _fallback_name(skills_root: Path) -> str:
+def _fallback_owner(skills_root: Path) -> Path:
     owner = skills_root.parent
     while owner.name.startswith(".") and owner.parent != owner:
         owner = owner.parent
-    return owner.name
+    return owner
 
 
 def _plugin_skills(paths: Paths) -> list:
@@ -93,11 +103,14 @@ def _plugin_skills(paths: Paths) -> list:
     candidates, manifest_roots = _manifest_plugins(root)
     for md in root.rglob("SKILL.md"):
         d = md.parent
-        if d.parent.name != "skills" or "marketplaces" in d.relative_to(root).parts:
+        if d.parent.name != "skills":
+            continue
+        owner = _fallback_owner(d.parent)
+        if owner == root or _not_installed(root, owner):
             continue
         if any(r == d or r in d.parents for r in manifest_roots):
             continue
-        candidates.append((_fallback_name(d.parent), d))
+        candidates.append((owner.name, d))
     best: dict = {}
     for plugin, d in candidates:
         key = (plugin, d.name)

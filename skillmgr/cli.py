@@ -1,0 +1,228 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from pathlib import Path
+from typing import Callable, Optional
+
+from . import __doc__ as PKG_DOC
+from .paths import Paths
+from .registry import COLUMNS, Registry, Row
+from .scan import scan
+
+SCRIPT_SUFFIXES = {".sh", ".py", ".js", ".ts", ".rb", ".pl", ".bash", ".zsh"}
+
+
+class CliError(Exception):
+    def __init__(self, message: str, code: int = 1):
+        super().__init__(message)
+        self.code = code
+
+
+class Ambiguous(CliError):
+    def __init__(self, name: str, matches: list):
+        lines = "\n".join(f"  {r.path}  ({r.scope})" for r in matches)
+        super().__init__(f"More than one skill is named '{name}'. Pick one with --path:\n{lines}", 2)
+        self.matches = matches
+
+
+class NotFound(CliError):
+    def __init__(self, name: str):
+        super().__init__(f"No skill named '{name}' in the registry. Try `skillm scan` first.", 1)
+
+
+def emit(args, data, human: Callable[[], str]) -> None:
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2, default=str))
+    else:
+        text = human()
+        if text:
+            print(text)
+
+
+def resolve_one(registry: Registry, name: str, path_opt: Optional[str]) -> Row:
+    if path_opt:
+        key = str(Path(path_opt).expanduser())
+        row = registry.rows.get(key) or registry.rows.get(str(Path(key).resolve()))
+        if row is None or row.status != "active":
+            raise CliError(f"No active skill at {path_opt}.")
+        return row
+    matches = registry.get_by_name(name)
+    if not matches:
+        raise NotFound(name)
+    if len(matches) > 1:
+        raise Ambiguous(name, matches)
+    return matches[0]
+
+
+def is_script(rel: str) -> bool:
+    p = Path(rel)
+    return p.suffix.lower() in SCRIPT_SUFFIXES or (p.parts and p.parts[0] in ("scripts", "bin"))
+
+
+def list_files(folder: Path) -> list:
+    if not folder.is_dir():
+        return []
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*")
+                  if p.is_file() and ".git" not in p.relative_to(folder).parts)
+
+
+def _table(rows: list, cols: list) -> str:
+    widths = [max(len(c[0]), *(len(str(r[i])) for r in rows)) if rows else len(c[0])
+              for i, c in enumerate(cols)]
+    head = "  ".join(c[0].ljust(w) for c, w in zip(cols, widths))
+    lines = [head, "  ".join("-" * w for w in widths)]
+    for r in rows:
+        lines.append("  ".join(str(v).ljust(w) for v, w in zip(r, widths)).rstrip())
+    return "\n".join(lines)
+
+
+def _short(text: str, n: int = 60) -> str:
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _day(ts: str) -> str:
+    return ts[:10] if ts else "-"
+
+
+LIST_KEYS = ["name", "scope", "source_type", "source_repo", "installed_at", "last_used_at", "description", "path"]
+
+
+def list_rows(args, paths: Paths) -> list:
+    reg = Registry.load(paths)
+    rows = reg.active()
+    if args.scope:
+        rows = [r for r in rows if r.scope == args.scope]
+    if args.unknown:
+        rows = [r for r in rows if r.source_type in ("unknown", "guessed")]
+    return sorted(rows, key=lambda r: (r.scope, r.name))
+
+
+def render_rows(rows: list) -> str:
+    return _table(
+        [(r.name, r.scope, r.source_repo or r.source_type, _day(r.installed_at),
+          _day(r.last_used_at) if r.last_used_at else "no record", _short(r.description)) for r in rows],
+        [("NAME",), ("SCOPE",), ("ORIGIN",), ("INSTALLED",), ("LAST USED",), ("DESCRIPTION",)])
+
+
+# ---- commands -------------------------------------------------------------
+
+def cmd_scan(args, paths: Paths) -> int:
+    usage = None
+    try:
+        from .usage import latest_usage
+        usage = latest_usage(paths)
+    except ImportError:
+        pass
+    res = scan(paths, args.project or [], usage=usage)
+    data = {"total": res.total, "added": [r.name for r in res.added], "removed": [r.name for r in res.removed]}
+    emit(args, data, lambda: (
+        f"Scanned {res.total} skills: {len(res.added)} new, {len(res.removed)} gone since last scan."
+        + (f"\n  new: {', '.join(data['added'])}" if data["added"] else "")
+        + (f"\n  gone: {', '.join(data['removed'])}" if data["removed"] else "")))
+    return 0
+
+
+def cmd_list(args, paths: Paths) -> int:
+    if not paths.registry_file.exists():
+        emit(args, [], lambda: "No skills recorded yet. Run `skillm scan` first.")
+        return 0
+    rows = list_rows(args, paths)
+    emit(args, [{k: getattr(r, k) for k in LIST_KEYS} for r in rows],
+         lambda: render_rows(rows) if rows else "No matching skills.")
+    return 0
+
+
+def cmd_info(args, paths: Paths) -> int:
+    row = resolve_one(Registry.load(paths), args.name, args.path)
+    files = list_files(Path(row.path))
+    scripts = [f for f in files if is_script(f)]
+    data = dict(row.to_dict(), files=files, scripts=scripts)
+
+    def human() -> str:
+        lines = [f"{row.name}  ({row.scope})", f"  {row.description}", "",
+                 f"  path:        {row.path}",
+                 f"  origin:      {row.source_type}" + (f" — {row.source_repo}" if row.source_repo else ""),
+                 ]
+        if row.source_path:
+            lines.append(f"  repo path:   {row.source_path}")
+        if row.source_commit:
+            lines.append(f"  commit:      {row.source_commit}")
+        lines += [f"  installed:   {row.installed_at or '-'}",
+                  f"  last used:   {row.last_used_at or 'no recorded use'}"]
+        if row.notes:
+            lines.append(f"  notes:       {row.notes}")
+        lines += ["", "  files:"] + [f"    {f}" + (" [script]" if f in scripts else "") for f in files]
+        return "\n".join(lines)
+
+    emit(args, data, human)
+    return 0
+
+
+def cmd_report(args, paths: Paths) -> int:
+    out = Path(args.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    rows = sorted(Registry.load(paths).active(), key=lambda r: (r.scope, r.name))
+    with open(out / "skills-report.csv", "w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(COLUMNS)
+        for r in rows:
+            w.writerow([getattr(r, c) for c in COLUMNS])
+    md = ["# My Claude Code skills", "",
+          "| Name | Scope | Origin | Installed | Last used | Description |",
+          "|---|---|---|---|---|---|"]
+    for r in rows:
+        desc = r.description.replace("|", "\\|")
+        md.append(f"| {r.name} | {r.scope} | {r.source_repo or r.source_type} | {_day(r.installed_at)} | "
+                  f"{_day(r.last_used_at) if r.last_used_at else 'no record'} | {desc} |")
+    (out / "skills-report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    emit(args, {"csv": str(out / "skills-report.csv"), "markdown": str(out / "skills-report.md"),
+                "count": len(rows)},
+         lambda: f"Wrote {len(rows)} skills to {out / 'skills-report.md'} and {out / 'skills-report.csv'}")
+    return 0
+
+
+COMMANDS: dict = {}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="machine-readable output")
+    parser = argparse.ArgumentParser(prog="skillm", description=PKG_DOC)
+    sub = parser.add_subparsers(dest="command", metavar="<command>")
+
+    p = sub.add_parser("scan", parents=[common], help="find all skills and update the registry")
+    p.add_argument("--project", action="append", help="also scan this project folder (repeatable)")
+    COMMANDS["scan"] = cmd_scan
+
+    p = sub.add_parser("list", parents=[common], help="list skills")
+    p.add_argument("--scope", choices=["personal", "project", "plugin"])
+    p.add_argument("--unknown", action="store_true", help="only skills with unknown or guessed origin")
+    COMMANDS["list"] = cmd_list
+
+    p = sub.add_parser("info", parents=[common], help="everything known about one skill")
+    p.add_argument("name")
+    p.add_argument("--path", help="pick one when several skills share a name")
+    COMMANDS["info"] = cmd_info
+
+    p = sub.add_parser("report", parents=[common], help="write a CSV + Markdown report")
+    p.add_argument("--out", default=".", help="folder to write the report into")
+    COMMANDS["report"] = cmd_report
+
+    return parser
+
+
+def main(argv: Optional[list] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 0
+    paths = Paths.from_env()
+    try:
+        return COMMANDS[args.command](args, paths)
+    except CliError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
